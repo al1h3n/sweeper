@@ -9,77 +9,117 @@
 # Part of the Cleanus Pack.
 # ==============================================================================
 
-# Colors, but only when stdout is a terminal. Under systemd, cron or a pipe the
-# escape codes would end up as literal garbage in the log.
-# shellcheck disable=SC2034 # BLUE is unused here, kept for user tweaks
 if [ -t 1 ];then
-	GREEN="\e[32m"
-	YELLOW="\e[33m"
-	RED="\e[31m"
-	BLUE="\e[34m"
-	RESET="\e[0m"
-	PINK="\033[38;5;213m"
-	PURPLE="\033[38;5;171m"
-	VIOLET="\033[38;5;141m"
-	YELLOW2="\033[38;5;226m"
-	CYAN="\033[38;5;37m"
-	AZURE="\033[38;5;33m"
-	ROSE="\033[38;5;197m"
-	LIME="\033[38;5;46m"
-	echo -e "\033]0;Sweeper v1 - al1h3n | PART of Cleanus Pack v1\007"
+	GREEN="\e[32m"; YELLOW="\e[33m"; RED="\e[31m"; RESET="\e[0m"
+	PINK="\033[38;5;213m"; PURPLE="\033[38;5;171m"; VIOLET="\033[38;5;141m"
+	YELLOW2="\033[38;5;226m"; CYAN="\033[38;5;37m"; AZURE="\033[38;5;33m"
+	ROSE="\033[38;5;197m"; LIME="\033[38;5;46m"
+	echo -e "\033]0;Sweeper v2 - al1h3n | PART of Cleanus Pack\007"
 else
-	GREEN=""; YELLOW=""; RED=""; BLUE=""; RESET=""
+	GREEN=""; YELLOW=""; RED=""; RESET=""
 	PINK=""; PURPLE=""; VIOLET=""; YELLOW2=""
 	CYAN=""; AZURE=""; ROSE=""; LIME=""
 fi
 
-# If script is not run as root, restart it as root automatically.
 if [ "$EUID" -ne 0 ];then
 	echo -e "${YELLOW}Elevation needed. Restarting with sudo..${RESET}"
 	exec sudo "${BASH:-bash}" "$0" "$@"
 fi
 
+TOTAL_DISK_FREED_KB=0
+
 exists(){
 	command -v "$1" >/dev/null 2>&1
 }
 
-# True when we can prompt a human. Interactive package managers are skipped
-# otherwise, so the script never hangs in a systemd unit or a cron job.
 interactive(){
 	[ -t 0 ]
 }
 
-# Human readable size of a path. Prints 0 when the path is missing.
-size_of(){
+# POSIX KiB size of a path (works on Linux, FreeBSD, OpenBSD, macOS).
+size_kb(){
 	[ -e "$1" ] || { echo 0; return 0; }
-	du -sh "$1" 2>/dev/null | cut -f1
+	du -sk "$1" 2>/dev/null | awk '{print $1+0; exit}'
 }
 
-# Empty a log file, but only if it already exists. Plain `truncate` would
-# create the file, which fabricates logs on distros that never had them.
+fmt_kb(){
+	awk -v kb="${1:-0}" 'BEGIN{
+		if (kb <= 0) { print "0 B"; exit }
+		if (kb < 1024) { printf "%d KiB\n", kb; exit }
+		if (kb < 1048576) { printf "%.1f MiB\n", kb/1024; exit }
+		printf "%.2f GiB\n", kb/1048576
+	}'
+}
+
+# Deletes visible AND hidden contents of a directory, then prints actual freed space.
+clean_dir_contents(){
+	local dir="$1" before after freed
+	[ -d "$dir" ] || { echo 0; return 0; }
+	before=$(size_kb "$dir")
+	(shopt -s dotglob nullglob; rm -rf -- "${dir:?}/"*) 2>/dev/null
+	after=$(size_kb "$dir")
+	freed=$(( before > after ? before - after : 0 ))
+	TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+	echo "$freed"
+}
+
+mem_avail_kb(){
+	[ -r /proc/meminfo ] || { echo 0; return 0; }
+	awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{print (a>0 ? a : f)+0}' /proc/meminfo
+}
+
 truncate_log(){
-	[ -f "$1" ] && truncate -s 0 "$1"
-	return 0
+	[ -f "$1" ] || return 0
+	local before after freed
+	before=$(size_kb "$1")
+	truncate -s 0 "$1" 2>/dev/null || return 0
+	after=$(size_kb "$1")
+	freed=$(( before > after ? before - after : 0 ))
+	TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
 }
 
-# Warn once about a tool we wanted but do not have, instead of dying.
 missing(){
 	echo -e "${RED} -> $1 not found, skipping.${RESET}"
 }
+
+run_as_user(){
+	local user="$1"; shift
+	if [ -z "$user" ] || [ "$user" = "root" ];then
+		"$@"
+	elif exists sudo;then
+		sudo -H -u "$user" "$@"
+	elif exists su;then
+		su -s /bin/sh "$user" -c "$(printf '%q ' "$@")"
+	else
+		return 1
+	fi
+}
+
+# Identify a non-root user for tools that refuse root (brew, yay, paru).
+NON_ROOT_USER="${SUDO_USER:-}"
+if [ -z "$NON_ROOT_USER" ] || [ "$NON_ROOT_USER" = "root" ];then
+	NON_ROOT_USER=""
+	for d in /home/* /Users/*;do
+		[ -d "$d" ] || continue
+		u=$(basename "$d")
+		if [ "$u" != "Shared" ] && id "$u" >/dev/null 2>&1;then
+			NON_ROOT_USER="$u"
+			break
+		fi
+	done
+fi
 
 echo -e "${PINK}Sweeper by${RESET} ${PURPLE}al1h3n${RESET} | ${VIOLET}PART${RESET} of ${YELLOW2}Cleanus Pack${RESET}"
 echo -e "${GREEN}=========================================="
 echo -e "    STARTING SYSTEM MAINTENANCE TASK      "
 echo -e "==========================================${RESET}"
 
-echo -e "\n${CYAN}[1/2] Cleaning kernel (trash, logs, tmp, swap)...${RESET}"
+echo -e "\n${CYAN}[1/2] Cleaning system (trash, caches, logs, tmp, dumps, memory)...${RESET}"
 
-echo " -> Rebuilding font cache..."
-if exists fc-cache;then fc-cache -rv;else missing fc-cache;fi
+echo " -> Cleaning temporary files (/tmp, /var/tmp, systemd-tmpfiles)..."
+if exists systemd-tmpfiles;then systemd-tmpfiles --clean 2>/dev/null;fi
 
-echo " -> Cleaning temporary files..."
-# Whitelist the sockets and lock directories a running desktop still needs.
-# A blind `rm -rf /tmp/*` kills X11, Wayland and systemd unit private dirs.
+before=$(size_kb /tmp)
 find /tmp -mindepth 1 -maxdepth 1 \
 	! -name '.X11-unix' \
 	! -name '.ICE-unix' \
@@ -87,154 +127,344 @@ find /tmp -mindepth 1 -maxdepth 1 \
 	! -name '.font-unix' \
 	! -name '.Test-unix' \
 	! -name 'systemd-private-*' \
-	-exec rm -rf {} + 2>/dev/null
+	! -name 'tmux-*' \
+	! -name 'ssh-*' \
+	! -name 'screens' \
+	-exec rm -rf -- {} + 2>/dev/null
+after=$(size_kb /tmp)
+freed=$(( before > after ? before - after : 0 ))
+TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+echo -e "${GREEN}    freed $(fmt_kb "$freed") from /tmp${RESET}"
 
-echo " -> Cleaning logs..."
-# find instead of /var/log/**/*.gz: `**` only recurses when globstar is on,
-# so the old glob silently skipped every nested log directory.
-find /var/log -type f \( -name '*.gz' -o -name '*.1' \) -delete 2>/dev/null
-if exists journalctl;then journalctl --vacuum-time=1d;fi
-truncate_log /var/log/alternatives.log
-truncate_log /var/log/syslog
+if [ -d /var/tmp ];then
+	before=$(size_kb /var/tmp)
+	find /var/tmp -mindepth 1 -maxdepth 1 \
+		! -name 'systemd-private-*' \
+		-exec rm -rf -- {} + 2>/dev/null
+	after=$(size_kb /var/tmp)
+	freed=$(( before > after ? before - after : 0 ))
+	TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+	echo -e "${GREEN}    freed $(fmt_kb "$freed") from /var/tmp${RESET}"
+fi
 
-for user_dir in /home/*;do
-	[ -d "$user_dir" ] || continue
-	user_name=$(basename "$user_dir")
-	echo -e " -> Cleaning trash & cache for ${ROSE}${user_name}${RESET}"
-	cache_size=$(size_of "$user_dir/.cache")
-	trash_size=$(size_of "$user_dir/.local/share/Trash")
-	rm -rf "${user_dir:?}/.cache/"* 2>/dev/null
-	rm -rf "${user_dir:?}/.local/share/Trash/"* 2>/dev/null
-	echo -e "${GREEN}    freed ~${cache_size} of cache, ~${trash_size} of trash${RESET}"
+echo " -> Cleaning logs & crash dumps..."
+before=$(size_kb /var/log)
+find /var/log -type f \( \
+	-name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.bz2' \
+	-o -name '*.old' -o -name '*.[0-9]' \
+\) -delete 2>/dev/null
+if exists journalctl;then journalctl --rotate --vacuum-time=1s 2>/dev/null;fi
+after=$(size_kb /var/log)
+freed=$(( before > after ? before - after : 0 ))
+TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+
+for lf in /var/log/alternatives.log /var/log/syslog /var/log/messages /var/log/kern.log /var/log/daemon.log;do
+	truncate_log "$lf"
 done
 
-echo " -> Dropping caches and cycling swap..."
+clean_dir_contents /var/lib/systemd/coredump >/dev/null
+clean_dir_contents /var/crash >/dev/null
+
+echo " -> Cleaning user caches, trash & dev caches..."
+for user_dir in /root /home/* /Users/*;do
+	[ -d "$user_dir" ] || continue
+	user_name=$(basename "$user_dir")
+	[ "$user_name" = "Shared" ] && continue
+	id "$user_name" >/dev/null 2>&1 || continue
+
+	echo -e " -> Cleaning trash & cache for ${ROSE}${user_name}${RESET}"
+	c_freed=$(clean_dir_contents "$user_dir/.cache")
+	t_freed=$(clean_dir_contents "$user_dir/.local/share/Trash")
+	if [ -d "$user_dir/Library/Caches" ];then
+		mc_freed=$(clean_dir_contents "$user_dir/Library/Caches")
+		c_freed=$(( c_freed + mc_freed ))
+	fi
+	if [ -d "$user_dir/.Trash" ];then
+		mt_freed=$(clean_dir_contents "$user_dir/.Trash")
+		t_freed=$(( t_freed + mt_freed ))
+	fi
+	# Cargo caches (no built-in cargo cache cleaner without cargo-cache)
+	clean_dir_contents "$user_dir/.cargo/registry/cache" >/dev/null
+	clean_dir_contents "$user_dir/.cargo/registry/src" >/dev/null
+	clean_dir_contents "$user_dir/.cargo/git/db" >/dev/null
+	echo -e "${GREEN}    freed $(fmt_kb "$c_freed") of cache, $(fmt_kb "$t_freed") of trash${RESET}"
+done
+
+echo " -> Rebuilding font cache..."
+clean_dir_contents /var/cache/fontconfig >/dev/null
+if exists fc-cache;then fc-cache -rfv >/dev/null 2>&1;else missing fc-cache;fi
+
+echo " -> Reclaiming Linux kernel page/slab cache & compacting memory..."
 sync
-# 3 is the best.
-echo 3 >/proc/sys/vm/drop_caches 2>/dev/null||echo -e "${YELLOW} -> Could not drop caches (read-only /proc?).${RESET}"
-# Only works if you have enough RAM to hold current swap data.
-if exists swapoff && swapoff -a;then
-	swapon -a
+mem_before=$(mem_avail_kb)
+if [ -w /proc/sys/vm/drop_caches ];then
+	echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || echo -e "${YELLOW} -> Could not drop caches.${RESET}"
 else
-	echo -e "${YELLOW} -> Swap not cycled (not enough free RAM?).${RESET}"
+	echo -e "${YELLOW} -> /proc/sys/vm/drop_caches unavailable on this OS/container.${RESET}"
+fi
+if [ -w /proc/sys/vm/compact_memory ];then
+	echo 1 >/proc/sys/vm/compact_memory 2>/dev/null || true
+fi
+mem_after=$(mem_avail_kb)
+mem_reclaimed=$(( mem_after > mem_before ? mem_after - mem_before : 0 ))
+echo -e "${GREEN}    reclaimed $(fmt_kb "$mem_reclaimed") of kernel page/slab cache${RESET}"
+
+if exists swapoff && [ -r /proc/swaps ];then
+	if grep -q '^/dev/zram' /proc/swaps 2>/dev/null;then
+		echo -e "${YELLOW} -> Active zram swap detected; skipping swapoff -a (swapon -a would not restore zram).${RESET}"
+	else
+		swap_used_kb=$(awk 'NR>1{u+=$4} END{print u+0}' /proc/swaps)
+		avail_now_kb=$(mem_avail_kb)
+		if [ "$swap_used_kb" -eq 0 ];then
+			echo " -> Swap is already empty."
+		elif [ "$avail_now_kb" -gt "$swap_used_kb" ] && swapoff -a && swapon -a;then
+			echo -e "${GREEN}    cycled $(fmt_kb "$swap_used_kb") of swap back to RAM${RESET}"
+		else
+			echo -e "${YELLOW} -> Swap not cycled (not enough free RAM or non-fstab swap).${RESET}"
+		fi
+	fi
 fi
 
-echo -e "\n${AZURE}[2/2] Cleaning package managers...${RESET}"
+echo -e "\n${AZURE}[2/2] Updating EVERYTHING & purging ALL package manager caches...${RESET}"
 
-if exists pct;then # Proxmox.
-truncate_log /var/log/pve/tasks/index
+# Debian / Ubuntu / Mint / Kali / Proxmox
+if exists apt;then
+	export DEBIAN_FRONTEND=noninteractive
+	apt update
+	apt full-upgrade -y
+	apt autopurge -y
+	apt clean
+	rc_pkgs=$(dpkg -l 2>/dev/null | awk '/^rc/{print $2}')
+	if [ -n "$rc_pkgs" ];then
+		# shellcheck disable=SC2086
+		dpkg --purge $rc_pkgs
+	fi
+elif exists apt-get;then
+	export DEBIAN_FRONTEND=noninteractive
+	apt-get update
+	apt-get dist-upgrade -y
+	apt-get autoremove --purge -y
+	apt-get clean
 fi
 
-if exists pacman;then # Arch, Endeavour, Cachy, Manjaro etc.
-pacman -Syu --noconfirm
-mapfile -t orphans < <(pacman -Qdttq || true)
-[ ${#orphans[@]} -gt 0 ]&&pacman -Runs "${orphans[@]}" --noconfirm
-mapfile -t deps < <(pacman -Qqd || true)
-[ ${#deps[@]} -gt 0 ]&&pacman -Rsu "${deps[@]}" --noconfirm
-pacman -Scc --noconfirm
+# Fedora / RHEL / CentOS / Alma / Rocky
+if exists dnf5;then
+	dnf5 upgrade --refresh -y
+	dnf5 distro-sync -y
+	dnf5 autoremove -y
+	if exists dnf4;then dnf4 remove --duplicates -y;fi
+	dnf5 clean all
+elif exists dnf;then
+	dnf upgrade --refresh -y
+	dnf remove --duplicates -y
+	dnf autoremove -y
+	dnf clean all
+elif exists yum;then
+	yum update -y
+	yum autoremove -y
+	yum clean all
 fi
 
-if exists paccache;then # Arch.
-before=$(size_of /var/cache/pacman/pkg)
-paccache -ruk0;paccache -rk1
-echo -e "${GREEN}Cache went from ~${before} to ~$(size_of /var/cache/pacman/pkg)${RESET}"
-# Delete removed packages from disk, keep 2 recent versions.
+# Fedora Atomic / Silverblue / Kinoite / CoreOS
+if exists rpm-ostree;then
+	rpm-ostree upgrade
+	rpm-ostree cleanup -bprm
 fi
 
-if exists apt;then # Debian, Ubuntu, Mint, ELementaryOS, Kali, Proxmox. Includes dpkg as well.
-export DEBIAN_FRONTEND=noninteractive
-apt update;apt full-upgrade -y;apt autoremove -y;apt clean;apt autoclean
-elif exists apt-get;then # Older manager of Debian family. Skipped when apt already ran.
-export DEBIAN_FRONTEND=noninteractive
-apt-get update;apt-get full-upgrade -y;apt-get autoremove -y;apt-get clean
+# Arch / EndeavourOS / CachyOS / Manjaro (AUR helpers refuse root; prefer single pass)
+if exists paru && [ -n "$NON_ROOT_USER" ];then
+	before=$(size_kb /var/cache/pacman/pkg)
+	run_as_user "$NON_ROOT_USER" paru -Syu --noconfirm
+	run_as_user "$NON_ROOT_USER" paru -c --noconfirm
+	run_as_user "$NON_ROOT_USER" paru -Scc --noconfirm
+	after=$(size_kb /var/cache/pacman/pkg)
+	freed=$(( before > after ? before - after : 0 ))
+	TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+	echo -e "${GREEN}    pacman cache freed $(fmt_kb "$freed")${RESET}"
+elif exists yay && [ -n "$NON_ROOT_USER" ];then
+	before=$(size_kb /var/cache/pacman/pkg)
+	run_as_user "$NON_ROOT_USER" yay -Syu --noconfirm
+	run_as_user "$NON_ROOT_USER" yay -Ycc --noconfirm
+	run_as_user "$NON_ROOT_USER" yay -Scc --noconfirm
+	after=$(size_kb /var/cache/pacman/pkg)
+	freed=$(( before > after ? before - after : 0 ))
+	TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+	echo -e "${GREEN}    pacman cache freed $(fmt_kb "$freed")${RESET}"
+elif exists pacman;then
+	before=$(size_kb /var/cache/pacman/pkg)
+	pacman -Syu --noconfirm
+	orphans=()
+	while IFS= read -r line;do [ -n "$line" ] && orphans+=("$line");done < <(pacman -Qdttq 2>/dev/null || true)
+	[ ${#orphans[@]} -gt 0 ] && pacman -Runs "${orphans[@]}" --noconfirm
+	deps=()
+	while IFS= read -r line;do [ -n "$line" ] && deps+=("$line");done < <(pacman -Qqd 2>/dev/null || true)
+	[ ${#deps[@]} -gt 0 ] && pacman -Rsu "${deps[@]}" --noconfirm
+	pacman -Scc --noconfirm
+	after=$(size_kb /var/cache/pacman/pkg)
+	freed=$(( before > after ? before - after : 0 ))
+	TOTAL_DISK_FREED_KB=$(( TOTAL_DISK_FREED_KB + freed ))
+	echo -e "${GREEN}    pacman cache freed $(fmt_kb "$freed")${RESET}"
 fi
 
-if exists dnf;then # Fedora, RedHat.
-dnf upgrade --refresh -y
-dnf clean all;dnf autoremove -y
-# -y on the remove too, otherwise it blocks forever waiting for a keypress.
-mapfile -t extras < <(dnf repoquery --extras --qf '%{name}\n' || true)
-[ ${#extras[@]} -gt 0 ]&&dnf remove -y "${extras[@]}"
-if exists package-cleanup;then package-cleanup --orphans --leaves --cleandupes --noprompt;fi
+# Alpine
+if exists apk;then
+	apk update
+	apk upgrade
+	apk cache purge
 fi
 
-if exists apk;then # Alpine.
-apk update;apk upgrade
-apk cache clean
+# OpenBSD
+if exists pkg_add;then
+	pkg_add -I -Uu
+	syspatch
+	fw_update
+	pkg_delete -I -a
 fi
 
-if exists pkg_add;then # OpenBSD.
-pkg_add -I -Uu;syspatch;fw_update
-pkg_delete -I -a
-rcctl restart unwind;arp -da
+# FreeBSD vs Termux (both use `pkg`)
+if exists pkg;then
+	if [ "$(uname -s)" = "FreeBSD" ];then
+		pkg upgrade -y
+		pkg autoremove -y
+		pkg clean -ay
+	elif [ -n "${TERMUX_VERSION:-}" ];then
+		pkg upgrade -y
+		apt autopurge -y
+		apt clean
+	fi
 fi
 
-if exists zypper;then # OpenSUSE.
-zypper refresh;zypper --non-interactive dist-upgrade
-zypper clean --all
+# NetBSD / pkgsrc
+if exists pkgin;then
+	pkgin -y update
+	pkgin -y full-upgrade
+	pkgin -y autoremove
+	pkgin clean
 fi
 
-if exists emerge;then # Gentoo.
-if interactive;then
-emerge -a --sync;emerge -avuDN @world;emerge -a --depclean
-else
-emerge --sync;emerge -uDN --quiet @world;emerge --depclean --quiet
-fi
-if exists eclean-dist;then eclean-dist -d;eclean-pkg;fi
+# openSUSE
+if exists zypper;then
+	zypper ref
+	zypper -n dup
+	zypper cc -a
 fi
 
-if exists xbps-install;then # Void Linux.
-xbps-install -Syu;xbps-remove -Ooy;vkpurge rm all
+# Gentoo
+if exists emerge;then
+	emerge --sync
+	if interactive;then
+		emerge -avuDN @world
+		emerge -ac
+	else
+		emerge -uDN --quiet @world
+		emerge -cq
+	fi
+	if exists eclean-dist;then eclean-dist -d;fi
+	if exists eclean-pkg;then eclean-pkg -d;fi
 fi
 
-if exists eopkg;then # Solis.
-eopkg ur -y;eopkg upgrade -y;eopkg rmo;eopkg dc
+# Void Linux
+if exists xbps-install;then
+	xbps-install -Syu
+	xbps-remove -OOoy
+	if exists vkpurge;then vkpurge rm all;fi
 fi
 
-if exists slackpkg;then # Slackware.
-yes|slackpkg update;yes|slackpkg upgrade-all;yes|slackpkg clean-system
+# Solus
+if exists eopkg;then
+	eopkg ur -y
+	eopkg up -y
+	eopkg rmo -y
+	eopkg dc -y
 fi
 
-if exists flatpak;then # Additional PMs.
-flatpak update -y;flatpak uninstall -y --unused
+# Slackware
+if exists slackpkg;then
+	slackpkg -batch=on -default_answer=y -dialog=off update
+	slackpkg -batch=on -default_answer=y -dialog=off upgrade-all
+	clean_dir_contents /var/cache/packages >/dev/null
 fi
 
-if exists snap;then # Ubuntu.
-yes|snap refresh;rm -rf /var/lib/snapd/cache/*
+# OpenWrt
+if exists opkg;then
+	opkg update
+	clean_dir_contents /tmp/opkg-lists >/dev/null
 fi
 
-if exists brew;then # macOS.
-brew update;brew upgrade;brew upgrade --cask
-brew autoremove;brew cleanup --prune=all
+# Flatpak (system + per-user)
+if exists flatpak;then
+	flatpak update -y
+	flatpak uninstall --unused -y
+	for user_dir in /home/*;do
+		[ -d "$user_dir" ] || continue
+		u=$(basename "$user_dir")
+		id "$u" >/dev/null 2>&1 || continue
+		run_as_user "$u" flatpak --user update -y 2>/dev/null || true
+		run_as_user "$u" flatpak --user uninstall --unused -y 2>/dev/null || true
+	done
 fi
 
-if exists yay;then # Arch - AUR.
-yay -Syu --noconfirm
-mapfile -t orphans < <(yay -Qdtq || true)
-[ ${#orphans[@]} -gt 0 ]&&yay -Runs "${orphans[@]}" --noconfirm
-yay -Scc --noconfirm
+# Snap (Ubuntu / Linux)
+if exists snap;then
+	snap refresh
+	LANG=C snap list --all 2>/dev/null | awk '/disabled/{print $1, $3}' | while read -r s r;do
+		snap remove "$s" --revision="$r"
+	done
+	clean_dir_contents /var/lib/snapd/cache >/dev/null
 fi
 
-if exists paru;then # Arch - AUR.
-paru -Syu --noconfirm
-mapfile -t orphans < <(paru -Qdtq || true)
-[ ${#orphans[@]} -gt 0 ]&&paru -Runs "${orphans[@]}" --noconfirm
-paru -Scc --noconfirm
+# Homebrew (macOS / Linuxbrew — refuses root)
+if exists brew;then
+	if [ -n "$NON_ROOT_USER" ];then
+		run_as_user "$NON_ROOT_USER" brew update
+		run_as_user "$NON_ROOT_USER" brew upgrade
+		run_as_user "$NON_ROOT_USER" brew upgrade --cask 2>/dev/null || true
+		run_as_user "$NON_ROOT_USER" brew autoremove
+		run_as_user "$NON_ROOT_USER" brew cleanup -s --prune=all
+	else
+		echo -e "${YELLOW} -> Skipping brew (cannot run as root and no non-root user found).${RESET}"
+	fi
 fi
 
-# NixOS manages garbage collection declaratively (nix.gc.automatic), and
-# `-d` there deletes the generations you roll back to, so leave it alone.
-if exists nix-collect-garbage && [ ! -e /etc/NIXOS ];then # any OS with nix installed.
-nix-collect-garbage -d
+# Nix (non-NixOS)
+if exists nix-collect-garbage && [ ! -e /etc/NIXOS ];then
+	if exists nix-channel;then nix-channel --update;fi
+	if exists nix-env;then nix-env -u '*';fi
+	nix-collect-garbage -d
 fi
 
-# Enable to delete old generations.
-# if exists nix-collect-garbage;then
-# nix-collect-garbage -d
-# fi
+# GNU Guix
+if exists guix;then
+	guix pull
+	guix upgrade
+	guix gc -d
+fi
+
+# Containers
+if exists docker && docker info >/dev/null 2>&1;then
+	docker system prune -af --volumes
+fi
+if exists podman;then
+	podman system prune -af --volumes
+fi
+
+# Language / Developer Package Managers
+if exists pip3;then pip3 cache purge 2>/dev/null || true
+elif exists pip;then pip cache purge 2>/dev/null || true;fi
+if exists uv;then uv cache clean 2>/dev/null || true;fi
+if exists conda;then conda clean -ay 2>/dev/null || true;fi
+if exists mamba;then mamba clean -ay 2>/dev/null || true;fi
+if exists npm;then npm update -g 2>/dev/null || true; npm cache clean -f 2>/dev/null || true;fi
+if exists pnpm;then pnpm update -g 2>/dev/null || true; pnpm store prune 2>/dev/null || true;fi
+if exists yarn;then yarn cache clean 2>/dev/null || true;fi
+if exists bun;then bun upgrade 2>/dev/null || true; bun pm cache rm 2>/dev/null || true;fi
+if exists composer;then composer self-update 2>/dev/null || true; composer cc 2>/dev/null || true;fi
+if exists go;then go clean -cache -modcache 2>/dev/null || true;fi
+if exists gem;then gem update 2>/dev/null || true; gem cleanup 2>/dev/null || true;fi
 
 echo -e "\n${LIME}==========================================${RESET}"
 echo -e "${LIME}      SYSTEM CLEANING COMPLETE!           ${RESET}"
+echo -e "${LIME}  Disk freed: $(fmt_kb "$TOTAL_DISK_FREED_KB") | RAM cache: $(fmt_kb "$mem_reclaimed")${RESET}"
 echo -e "${LIME}==========================================${RESET}"
 
 exit 0
